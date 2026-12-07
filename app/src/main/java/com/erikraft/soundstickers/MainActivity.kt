@@ -4,19 +4,17 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Intent
 import android.content.res.ColorStateList
-import android.database.Cursor
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaExtractor
-import android.media.MediaMetadataRetriever
-import android.media.MediaFormat
 import android.net.Uri
 import android.os.Bundle
-import android.provider.OpenableColumns
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
 import android.widget.FrameLayout
@@ -25,11 +23,13 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.transformer.Composition
@@ -37,20 +37,24 @@ import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.ui.PlayerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.progressindicator.LinearProgressIndicator
+import com.google.android.material.slider.RangeSlider
+import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import java.io.File
-import java.text.Normalizer
 import java.util.Locale
 
 @UnstableApi
 class MainActivity : AppCompatActivity() {
     private enum class VisualKind { VIDEO, IMAGE }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var visualUri: Uri? = null
     private var audioUri: Uri? = null
@@ -61,19 +65,34 @@ class MainActivity : AppCompatActivity() {
     private var sourceFrameRate: Double? = null
     private var visualKind = VisualKind.VIDEO
     private var exportTransformer: Transformer? = null
+    private var exportCancelled = false
+    private var activeExportFile: File? = null
+    private var pendingSaveFile: File? = null
     private var previewPlayer: ExoPlayer? = null
+    private var audioPreviewPlayer: ExoPlayer? = null
+    private var audioPreviewUri: Uri? = null
+    private var syncingTrimControls = false
 
     private lateinit var content: LinearLayout
     private lateinit var previewPlayerView: PlayerView
     private lateinit var imagePreview: ImageView
     private lateinit var previewPlaceholder: TextView
+    private lateinit var playButton: MaterialButton
     private lateinit var visualFileLabel: TextView
     private lateinit var audioFileLabel: TextView
+    private lateinit var audioPreviewButton: MaterialButton
+    private lateinit var clearAudioButton: MaterialButton
+    private lateinit var trimFields: LinearLayout
     private lateinit var startInput: TextInputEditText
     private lateinit var endInput: TextInputEditText
+    private lateinit var trimSlider: RangeSlider
+    private lateinit var trimRangeLabel: TextView
+    private lateinit var imageDurationLabel: TextView
+    private lateinit var imageDurationSlider: Slider
     private lateinit var fpsDropdown: AutoCompleteTextView
     private lateinit var audioModeDropdown: AutoCompleteTextView
     private lateinit var createButton: MaterialButton
+    private lateinit var cancelExportButton: MaterialButton
     private lateinit var progress: LinearProgressIndicator
     private lateinit var progressLabel: TextView
 
@@ -87,13 +106,78 @@ class MainActivity : AppCompatActivity() {
             if (uri != null) onAudioSelected(uri)
         }
 
+    private val saveClipLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { target ->
+            val source = pendingSaveFile
+            pendingSaveFile = null
+            if (target == null || source == null) return@registerForActivityResult
+            saveClipCopy(source, target)
+        }
+
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            val transformer = exportTransformer ?: return
+            val holder = ProgressHolder()
+            val state = transformer.getProgress(holder)
+            if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                progress.isIndeterminate = false
+                progress.setProgressCompat(holder.progress, true)
+                progressLabel.text = "Renderizando… ${holder.progress}%"
+            }
+            mainHandler.postDelayed(this, 250)
+        }
+    }
+
+    private val loopTicker = object : Runnable {
+        override fun run() {
+            val player = previewPlayer ?: return
+            if (visualKind == VisualKind.VIDEO && player.isPlaying) {
+                if (player.currentPosition >= (currentEndSeconds() * 1000.0).toLong()) {
+                    player.seekTo((currentStartSeconds() * 1000.0).toLong())
+                }
+                mainHandler.postDelayed(this, 100)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        previewPlayer = ExoPlayer.Builder(this).build()
-        cleanupExpiredShares()
+        previewPlayer = ExoPlayer.Builder(this).build().apply {
+            addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (::playButton.isInitialized) playButton.text = if (isPlaying) "❚❚" else "▶"
+                    if (isPlaying) scheduleLoopTick()
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED && ::playButton.isInitialized) {
+                        playButton.text = "▶"
+                    }
+                }
+            })
+        }
+        audioPreviewPlayer = ExoPlayer.Builder(this).build().apply {
+            addListener(object : Player.Listener {
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (::audioPreviewButton.isInitialized) {
+                        audioPreviewButton.text = if (isPlaying) "Parar" else "Ouvir"
+                    }
+                }
+
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (playbackState == Player.STATE_ENDED && ::audioPreviewButton.isInitialized) {
+                        audioPreviewButton.text = "Ouvir"
+                    }
+                }
+            })
+        }
+        ClipFiles.cleanupExpired(this, CACHE_TTL_MS)
         buildNativeInterface()
+        installBackNavigationGuard()
         updateCreateButton()
     }
+
+    // ---------------------------------------------------------------- interface
 
     private fun buildNativeInterface() {
         val scroll = ScrollView(this).apply {
@@ -120,15 +204,9 @@ class MainActivity : AppCompatActivity() {
         buildTrimCard()
         buildDeliveryCard()
         content.addView(spacer(dp(24)))
+        addText("PROCESSAMENTO LOCAL", 10f, MUTED, bold = true, letterSpacing = 0.12f)
         addText(
-            "PROCESSAMENTO LOCAL",
-            10f,
-            MUTED,
-            bold = true,
-            letterSpacing = 0.12f
-        )
-        addText(
-            "Seus arquivos são processados no aparelho. O app só compartilha o MP4 final quando você escolhe o WhatsApp.",
+            "Seus arquivos são processados no aparelho. Nada é enviado para servidores e o app não usa a internet.",
             12f,
             MUTED,
             top = dp(7),
@@ -176,7 +254,7 @@ class MainActivity : AppCompatActivity() {
         addText("SEU ESTÚDIO", 10f, GREEN_LIGHT, bold = true, letterSpacing = 0.18f)
         addText("Crie clipes\ncom identidade sonora.", 31f, TEXT, bold = true, top = dp(10))
         addText(
-            "Edite um trecho curto, escolha a trilha e envie direto para o WhatsApp ou WhatsApp Business.",
+            "Recorte um trecho, escolha a trilha e envie com som para o WhatsApp ou WhatsApp Business.",
             14f,
             MUTED,
             top = dp(10),
@@ -212,6 +290,24 @@ class MainActivity : AppCompatActivity() {
             MUTED,
             gravity = Gravity.CENTER
         )
+        playButton = MaterialButton(this).apply {
+            text = "▶"
+            isAllCaps = false
+            textSize = 15f
+            insetTop = 0
+            insetBottom = 0
+            insetLeft = 0
+            insetRight = 0
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            cornerRadius = dp(24)
+            backgroundTintList = ColorStateList.valueOf(GREEN)
+            setTextColor(DARK_TEXT)
+            visibility = View.GONE
+            setOnClickListener { togglePreviewPlayback() }
+        }
         preview.addView(previewPlayerView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
@@ -224,6 +320,9 @@ class MainActivity : AppCompatActivity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ))
+        preview.addView(playButton, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(12), dp(12))
+        })
         card.addView(preview, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             dp(220)
@@ -242,6 +341,21 @@ class MainActivity : AppCompatActivity() {
         audioFileLabel = label("Nenhum áudio externo selecionado", 12f, MUTED, top = dp(10))
         card.addView(audioFileLabel)
 
+        val audioActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        audioPreviewButton = button("Ouvir", filled = false) { toggleAudioPreview() }.apply {
+            visibility = View.GONE
+        }
+        clearAudioButton = button("Remover", filled = false) { clearSelectedAudio() }.apply {
+            visibility = View.GONE
+        }
+        audioActions.addView(audioPreviewButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        audioActions.addView(spacer(dp(10)))
+        audioActions.addView(clearAudioButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(audioActions, matchWrap().apply { topMargin = dp(10) })
+
         addTextTo(card, "COMO USAR O ÁUDIO", 9f, MUTED, bold = true, top = dp(18))
         audioModeDropdown = dropdown(
             listOf("Manter áudio original", "Substituir pelo áudio escolhido", "Misturar os dois áudios")
@@ -258,7 +372,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildTrimCard() {
-        val card = sectionCard("03", "Ajuste do clipe", "O trecho final pode ter no máximo 10 segundos.")
+        val card = sectionCard("03", "Ajuste do clipe", "Arraste os marcadores ou digite os segundos. Máximo de 10 s.")
+
+        trimSlider = RangeSlider(this).apply {
+            valueFrom = 0f
+            valueTo = 10f
+            stepSize = 0f
+            values = listOf(0f, 5f)
+            visibility = View.GONE
+            setLabelFormatter { value -> formatSecondsLabel(value.toDouble()) }
+        }
+        trimSlider.addOnChangeListener { slider, _, _ ->
+            if (syncingTrimControls) return@addOnChangeListener
+            syncingTrimControls = true
+            val values = slider.values
+            if (values.size >= 2) {
+                updateTrimFields(values.first().toDouble(), values.last().toDouble())
+            }
+            syncingTrimControls = false
+        }
+        trimSlider.addOnSliderTouchListener(object : RangeSlider.OnSliderTouchListener {
+            override fun onStartTrackingTouch(slider: RangeSlider) {
+                pausePreview()
+            }
+
+            override fun onStopTrackingTouch(slider: RangeSlider) {
+                clampTrimAfterEdit()
+            }
+        })
+        card.addView(trimSlider, matchWrap().apply { topMargin = dp(14) })
+
+        trimRangeLabel = label("Trecho: —", 12f, GREEN_LIGHT, top = dp(4))
+        card.addView(trimRangeLabel)
+
+        imageDurationSlider = Slider(this).apply {
+            valueFrom = NativeExportRules.MIN_IMAGE_SECONDS.toFloat()
+            valueTo = NativeExportRules.MAX_IMAGE_SECONDS.toFloat()
+            stepSize = 0f
+            value = 5f
+            visibility = View.GONE
+        }
+        imageDurationSlider.addOnChangeListener { _, value, fromUser ->
+            if (fromUser) {
+                imageDurationLabel.text = "Duração do clipe: ${formatSecondsLabel(value.toDouble())}"
+                updateCreateButton()
+            }
+        }
+        card.addView(imageDurationSlider, matchWrap().apply { topMargin = dp(14) })
+        imageDurationLabel = label("Duração do clipe: 5,0 s", 12f, GREEN_LIGHT, top = dp(4))
+        imageDurationLabel.visibility = View.GONE
+        card.addView(imageDurationLabel)
 
         val trimRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -268,11 +431,17 @@ class MainActivity : AppCompatActivity() {
         startInput = startField.second
         val endField = textInput("Final (s)", "5.0")
         endInput = endField.second
-
+        trimFields = trimRow
         trimRow.addView(startField.first, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         trimRow.addView(spacer(dp(10)))
         trimRow.addView(endField.first, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        card.addView(trimRow, matchWrap().apply { topMargin = dp(16) })
+        card.addView(trimRow, matchWrap().apply { topMargin = dp(14) })
+
+        val applyTrimListener = View.OnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) clampTrimAfterEdit()
+        }
+        startInput.onFocusChangeListener = applyTrimListener
+        endInput.onFocusChangeListener = applyTrimListener
 
         addTextTo(card, "FPS MÁXIMO DE SAÍDA", 9f, MUTED, bold = true, top = dp(16))
         fpsDropdown = dropdown(listOf(
@@ -294,10 +463,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildDeliveryCard() {
         val card = sectionCard("04", "Enviar", "Gere um MP4 com o recorte e a faixa escolhidos.")
-        createButton = button("Criar clipe e abrir WhatsApp", filled = true) {
+        createButton = button("Criar clipe com som", filled = true) {
             startExport()
         }.apply { isEnabled = false }
         card.addView(createButton, matchWrap().apply { topMargin = dp(14) })
+
+        cancelExportButton = button("Cancelar exportação", filled = false) {
+            confirmCancelExport()
+        }.apply { visibility = View.GONE }
+        card.addView(cancelExportButton, matchWrap().apply { topMargin = dp(8) })
 
         progress = LinearProgressIndicator(this).apply {
             isIndeterminate = true
@@ -311,13 +485,15 @@ class MainActivity : AppCompatActivity() {
 
         addTextTo(
             card,
-            "O envio abre a conversa de compartilhamento do WhatsApp. O arquivo é enviado como vídeo; não é instalado automaticamente como figurinha sonora.",
+            "O envio abre o compartilhamento do WhatsApp com um vídeo MP4 e o áudio escolhido. O WhatsApp não permite que apps de terceiros instalem figurinhas sonoras no Android; este app entrega o clipe com som.",
             11f,
             WARNING,
             top = dp(14),
             lineSpacing = 1.12f
         )
     }
+
+    // ---------------------------------------------------------------- selection
 
     private fun onVisualSelected(uri: Uri) {
         retainReadPermission(uri)
@@ -330,52 +506,113 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
-        val size = querySize(uri)
+        val size = MediaProbe.sizeBytes(this, uri)
         if (size != null && size > MAX_SOURCE_BYTES) {
             showMessage("O arquivo visual ultrapassa 150 MB.")
             return
         }
 
-        val duration = if (kind == VisualKind.VIDEO) readDurationMs(uri) else IMAGE_DEFAULT_DURATION_MS
+        val duration = if (kind == VisualKind.VIDEO) MediaProbe.durationMs(this, uri) else null
         if (kind == VisualKind.VIDEO && (duration == null || duration <= 0L)) {
             showMessage("Não foi possível ler a duração deste vídeo.")
+            return
+        }
+        if (kind == VisualKind.VIDEO && duration != null &&
+            duration / 1000.0 < NativeExportRules.MIN_CLIP_SECONDS
+        ) {
+            showMessage("Este vídeo é curto demais: o clipe precisa ter pelo menos 0,1 segundo.")
             return
         }
 
         visualUri = uri
         visualKind = kind
-        visualName = queryDisplayName(uri).ifBlank { if (kind == VisualKind.VIDEO) "video" else "imagem" }
-        visualDurationMs = duration ?: IMAGE_DEFAULT_DURATION_MS
-        sourceFrameRate = if (kind == VisualKind.VIDEO) readVideoFrameRate(uri) else null
+        visualName = MediaProbe.displayName(this, uri).ifBlank {
+            if (kind == VisualKind.VIDEO) "video" else "imagem"
+        }
+        visualDurationMs = duration ?: (NativeExportRules.DEFAULT_IMAGE_DURATION_MS)
+        sourceFrameRate = if (kind == VisualKind.VIDEO) MediaProbe.videoFrameRate(this, uri) else null
 
         if (kind == VisualKind.VIDEO) {
-            imagePreview.visibility = View.GONE
-            previewPlaceholder.visibility = View.GONE
-            previewPlayerView.visibility = View.VISIBLE
-            previewPlayer?.apply {
-                stop()
-                clearMediaItems()
-                setMediaItem(MediaItem.fromUri(uri))
-                prepare()
-                playWhenReady = false
-            }
+            showVideoPreview(uri)
+            configureVideoTrim(duration ?: 0L)
         } else {
-            previewPlayer?.stop()
-            previewPlayerView.visibility = View.GONE
-            imagePreview.visibility = View.VISIBLE
-            previewPlaceholder.visibility = View.GONE
-            imagePreview.setImageURI(uri)
+            showImagePreview(uri)
+            configureImageTrim()
         }
 
-        val seconds = visualDurationMs / 1000.0
-        startInput.setText("0.0")
-        endInput.setText(String.format(Locale.US, "%.1f", minOf(seconds, 10.0)))
         visualFileLabel.text = visualName + if (kind == VisualKind.VIDEO) {
             " · vídeo · " + formatDuration(visualDurationMs)
         } else {
             " · imagem"
         }
         updateCreateButton()
+    }
+
+    private fun showVideoPreview(uri: Uri) {
+        imagePreview.setImageDrawable(null)
+        imagePreview.visibility = View.GONE
+        previewPlaceholder.visibility = View.GONE
+        previewPlayerView.visibility = View.VISIBLE
+        playButton.visibility = View.VISIBLE
+        previewPlayer?.apply {
+            stop()
+            clearMediaItems()
+            setMediaItem(MediaItem.fromUri(uri))
+            prepare()
+            playWhenReady = false
+        }
+    }
+
+    private fun showImagePreview(uri: Uri) {
+        previewPlayer?.stop()
+        previewPlayerView.visibility = View.GONE
+        playButton.visibility = View.GONE
+        previewPlaceholder.text = "Carregando imagem…"
+        previewPlaceholder.visibility = View.VISIBLE
+        imagePreview.visibility = View.GONE
+        Thread {
+            val bitmap = MediaProbe.decodePreview(this, uri, IMAGE_PREVIEW_MAX_PX)
+            runOnUiThread {
+                if (bitmap == null) {
+                    previewPlaceholder.text = "Não foi possível mostrar esta imagem."
+                    showMessage("Não foi possível mostrar esta imagem, mas o clipe ainda pode ser gerado.")
+                } else {
+                    previewPlaceholder.visibility = View.GONE
+                    imagePreview.setImageBitmap(bitmap)
+                    imagePreview.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    private fun configureVideoTrim(durationMs: Long) {
+        val durationSeconds = durationMs / 1000.0
+        trimFields.visibility = View.VISIBLE
+        trimSlider.visibility = View.VISIBLE
+        trimRangeLabel.visibility = View.VISIBLE
+        imageDurationSlider.visibility = View.GONE
+        imageDurationLabel.visibility = View.GONE
+
+        // Shrink the current handles before the upper bound changes so the slider never holds a
+        // value outside its range while a shorter video is loaded.
+        syncingTrimControls = true
+        trimSlider.valueFrom = 0f
+        trimSlider.values = listOf(0f, minOf(0.1f, trimSlider.valueTo))
+        trimSlider.valueTo = durationSeconds.toFloat().coerceAtLeast(0.2f)
+        syncingTrimControls = false
+        val end = NativeExportRules.snapSeconds(minOf(durationSeconds, NativeExportRules.MAX_CLIP_SECONDS))
+        setTrimControls(0.0, maxOf(NativeExportRules.MIN_CLIP_SECONDS, end))
+        seekPreviewToStart()
+    }
+
+    private fun configureImageTrim() {
+        trimFields.visibility = View.GONE
+        trimSlider.visibility = View.GONE
+        trimRangeLabel.visibility = View.GONE
+        imageDurationSlider.visibility = View.VISIBLE
+        imageDurationLabel.visibility = View.VISIBLE
+        imageDurationSlider.value = 5f
+        imageDurationLabel.text = "Duração do clipe: 5,0 s"
     }
 
     private fun onAudioSelected(uri: Uri) {
@@ -385,20 +622,25 @@ class MainActivity : AppCompatActivity() {
             showMessage("Escolha um arquivo de áudio compatível.")
             return
         }
-        val size = querySize(uri)
+        val size = MediaProbe.sizeBytes(this, uri)
         if (size != null && size > MAX_SOURCE_BYTES) {
             showMessage("O arquivo de áudio ultrapassa 150 MB.")
             return
         }
-        val duration = readDurationMs(uri)
+        val duration = MediaProbe.durationMs(this, uri)
         if (duration == null || duration <= 0L) {
             showMessage("Não foi possível ler a duração do áudio.")
             return
         }
         audioUri = uri
         audioDurationMs = duration
-        audioName = queryDisplayName(uri).ifBlank { "audio" }
+        audioName = MediaProbe.displayName(this, uri).ifBlank { "audio" }
         audioFileLabel.text = audioName + " · " + formatDuration(duration)
+        audioPreviewButton.visibility = View.VISIBLE
+        clearAudioButton.visibility = View.VISIBLE
+        audioPreviewPlayer?.stop()
+        audioPreviewUri = null
+        audioPreviewButton.text = "Ouvir"
         if (audioModeDropdown.text.isNullOrBlank() ||
             audioModeDropdown.text.toString().startsWith("Manter")
         ) {
@@ -407,17 +649,134 @@ class MainActivity : AppCompatActivity() {
         updateCreateButton()
     }
 
+    private fun clearSelectedAudio() {
+        audioPreviewPlayer?.stop()
+        audioPreviewUri = null
+        audioUri = null
+        audioDurationMs = 0L
+        audioName = ""
+        audioFileLabel.text = "Nenhum áudio externo selecionado"
+        audioPreviewButton.visibility = View.GONE
+        audioPreviewButton.text = "Ouvir"
+        clearAudioButton.visibility = View.GONE
+        audioModeDropdown.setText("Manter áudio original", false)
+        updateCreateButton()
+    }
+
+    private fun toggleAudioPreview() {
+        val player = audioPreviewPlayer ?: return
+        val uri = audioUri ?: return
+        if (player.isPlaying) {
+            player.pause()
+            return
+        }
+        if (audioPreviewUri != uri) {
+            player.setMediaItem(MediaItem.fromUri(uri))
+            player.prepare()
+            audioPreviewUri = uri
+        }
+        player.seekTo(0)
+        player.play()
+    }
+
+    // -------------------------------------------------------------------- trim
+
+    private fun currentStartSeconds(): Double =
+        if (visualKind == VisualKind.IMAGE) 0.0
+        else trimSlider.values.firstOrNull()?.toDouble() ?: 0.0
+
+    private fun currentEndSeconds(): Double =
+        if (visualKind == VisualKind.IMAGE) imageDurationSlider.value.toDouble()
+        else trimSlider.values.lastOrNull()?.toDouble() ?: 0.0
+
+    private fun setTrimControls(startSeconds: Double, endSeconds: Double) {
+        syncingTrimControls = true
+        trimSlider.values = listOf(startSeconds.toFloat(), endSeconds.toFloat())
+        updateTrimFields(startSeconds, endSeconds)
+        syncingTrimControls = false
+    }
+
+    private fun updateTrimFields(startSeconds: Double, endSeconds: Double) {
+        startInput.setText(String.format(Locale.US, "%.1f", startSeconds))
+        endInput.setText(String.format(Locale.US, "%.1f", endSeconds))
+        trimRangeLabel.text = "Trecho: " + formatSecondsLabel(startSeconds) + " → " +
+            formatSecondsLabel(endSeconds) + " · " +
+            formatSecondsLabel(endSeconds - startSeconds)
+    }
+
+    private fun clampTrimAfterEdit() {
+        if (visualKind != VisualKind.VIDEO || visualUri == null) return
+        val durationSeconds = visualDurationMs / 1000.0
+        val typedStart = parseSeconds(startInput.text) ?: currentStartSeconds()
+        val typedEnd = parseSeconds(endInput.text) ?: currentEndSeconds()
+        val (start, end) = NativeExportRules.clampClipRange(typedStart, typedEnd, durationSeconds)
+        setTrimControls(start, end)
+        seekPreviewToStart()
+        updateCreateButton()
+    }
+
+    private fun parseSeconds(value: CharSequence?): Double? =
+        value?.toString()?.trim()?.replace(',', '.')?.toDoubleOrNull()
+
+    private fun resolveClipRange(): Pair<Double, Double>? {
+        if (visualKind == VisualKind.IMAGE) {
+            return 0.0 to NativeExportRules.clampImageDuration(imageDurationSlider.value.toDouble())
+        }
+        val durationSeconds = visualDurationMs / 1000.0
+        val (start, end) = NativeExportRules.clampClipRange(
+            parseSeconds(startInput.text) ?: currentStartSeconds(),
+            parseSeconds(endInput.text) ?: currentEndSeconds(),
+            durationSeconds
+        )
+        setTrimControls(start, end)
+        if (!NativeExportRules.isValidClip(start, end, durationSeconds)) {
+            showMessage("O trecho deve ficar dentro do vídeo e ter entre 0,1 e 10 segundos.")
+            return null
+        }
+        return start to end
+    }
+
+    // ----------------------------------------------------------------- preview
+
+    private fun togglePreviewPlayback() {
+        val player = previewPlayer ?: return
+        if (visualKind != VisualKind.VIDEO || visualUri == null) return
+        if (player.isPlaying) {
+            player.pause()
+            return
+        }
+        val startMs = (currentStartSeconds() * 1000.0).toLong()
+        val endMs = (currentEndSeconds() * 1000.0).toLong()
+        if (player.currentPosition < startMs || player.currentPosition >= endMs) {
+            player.seekTo(startMs)
+        }
+        player.play()
+    }
+
+    private fun pausePreview() {
+        previewPlayer?.pause()
+        if (::playButton.isInitialized) playButton.text = "▶"
+    }
+
+    private fun seekPreviewToStart() {
+        if (visualKind != VisualKind.VIDEO || visualUri == null) return
+        pausePreview()
+        previewPlayer?.seekTo((currentStartSeconds() * 1000.0).toLong())
+    }
+
+    private fun scheduleLoopTick() {
+        mainHandler.removeCallbacks(loopTicker)
+        mainHandler.postDelayed(loopTicker, 100)
+    }
+
+    // ------------------------------------------------------------------ export
+
     private fun startExport() {
         val visual = visualUri ?: return
         if (exportTransformer != null) return
-
-        val startSeconds = parseSeconds(startInput.text) ?: Double.NaN
-        val endSeconds = parseSeconds(endInput.text) ?: Double.NaN
-        val durationSeconds = visualDurationMs / 1000.0
-        if (!NativeExportRules.isValidClip(startSeconds, endSeconds, durationSeconds)) {
-            showMessage("O trecho deve ficar dentro da mídia e ter entre 0,1 e 10 segundos.")
-            return
-        }
+        val range = resolveClipRange() ?: return
+        val startSeconds = range.first
+        val endSeconds = range.second
         if (visualKind == VisualKind.IMAGE && startSeconds != 0.0) {
             showMessage("Para uma imagem estática, o início do clipe deve ser 0.")
             return
@@ -435,23 +794,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val fpsSelection = when (fpsDropdown.text?.toString()) {
-            "30 FPS" -> "30"
-            "25 FPS" -> "25"
-            "20 FPS" -> "20"
-            "15 FPS" -> "15"
-            "12 FPS" -> "12"
-            "10 FPS" -> "10"
-            "8 FPS" -> "8"
-            "6 FPS" -> "6"
-            "5 FPS" -> "5"
-            else -> "auto"
+        val fpsSelection = fpsSelectionValue()
+        val fps = NativeExportRules.resolveFps(
+            fpsSelection,
+            sourceFrameRate,
+            visualKind == VisualKind.IMAGE
+        ) ?: run {
+            showMessage("Selecione um FPS válido.")
+            return
         }
-        val fps = NativeExportRules.resolveFps(fpsSelection, sourceFrameRate, visualKind == VisualKind.IMAGE)
-            ?: run {
-                showMessage("Selecione um FPS válido.")
-                return
-            }
 
         val clipStartMs = (startSeconds * 1000.0).toLong()
         val clipEndMs = (endSeconds * 1000.0).toLong()
@@ -469,7 +820,7 @@ class MainActivity : AppCompatActivity() {
             visualItemBuilder.setImageDurationMs(clipDurationMs)
         }
 
-        val replaceAudio = useCustomAudio && modeIndex == 1
+        val replaceAudio = useCustomAudio && (modeIndex == 1 || visualKind == VisualKind.IMAGE)
         val editedVisualBuilder = EditedMediaItem.Builder(visualItemBuilder.build())
             .setFrameRate(fps)
         if (replaceAudio && visualKind == VisualKind.VIDEO) {
@@ -477,9 +828,7 @@ class MainActivity : AppCompatActivity() {
         }
         val editedVisual = editedVisualBuilder.build()
 
-        val visualSequence = if (
-            visualKind == VisualKind.VIDEO && !replaceAudio
-        ) {
+        val visualSequence = if (visualKind == VisualKind.VIDEO && !replaceAudio) {
             EditedMediaItemSequence.withAudioAndVideoFrom(listOf(editedVisual))
         } else {
             EditedMediaItemSequence.withVideoFrom(listOf(editedVisual))
@@ -487,11 +836,10 @@ class MainActivity : AppCompatActivity() {
 
         val composition = try {
             if (useCustomAudio) {
-                val audio = customAudio
                 val audioClipEndMs = minOf(audioDurationMs, clipDurationMs)
                 if (audioClipEndMs <= 0L) throw IllegalStateException("A faixa de áudio está vazia.")
                 val audioItem = MediaItem.Builder()
-                    .setUri(audio)
+                    .setUri(customAudio)
                     .setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()
                             .setStartPositionMs(0L)
@@ -513,29 +861,29 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        stopPreviewAudio()
-        previewPlayer?.pause()
-        val outputDirectory = runCatching { getShareDirectory() }.getOrElse { error ->
+        pausePreview()
+        audioPreviewPlayer?.pause()
+        val outputFile = runCatching { ClipFiles.newClipFile(this, visualName) }.getOrElse { error ->
             showMessage(error.message ?: "Não foi possível preparar o armazenamento temporário.")
             return
         }
-        val outputFile = File(
-            outputDirectory,
-            safeOutputBaseName(visualName) + "-" + System.currentTimeMillis() + ".mp4"
-        )
-        setExportBusy(true, "Renderizando MP4 a $fps FPS…")
+        exportCancelled = false
+        activeExportFile = outputFile
+        setExportBusy(true)
+        progressLabel.text = "Renderizando MP4 a $fps FPS…"
 
         val listener = object : Transformer.Listener {
             override fun onCompleted(composition: Composition, result: ExportResult) {
                 exportTransformer = null
+                activeExportFile = null
+                mainHandler.removeCallbacks(progressTicker)
                 setExportBusy(false)
                 if (!outputFile.isFile || outputFile.length() <= 0L) {
                     outputFile.delete()
                     showMessage("A exportação terminou sem gerar um arquivo válido.")
                     return
                 }
-                showMessage("Clipe criado. Escolha o WhatsApp para enviar.")
-                openWhatsAppSelector(outputFile)
+                showResultDialog(outputFile, endSeconds - startSeconds, fps)
             }
 
             override fun onError(
@@ -544,9 +892,15 @@ class MainActivity : AppCompatActivity() {
                 exception: ExportException
             ) {
                 exportTransformer = null
+                activeExportFile = null
+                mainHandler.removeCallbacks(progressTicker)
                 setExportBusy(false)
                 outputFile.delete()
-                showMessage(exception.message ?: "Falha ao renderizar o clipe neste dispositivo.")
+                if (exportCancelled) {
+                    exportCancelled = false
+                } else {
+                    showExportError(ExportErrors.describe(exception))
+                }
             }
         }
 
@@ -555,12 +909,114 @@ class MainActivity : AppCompatActivity() {
                 .addListener(listener)
                 .build()
             exportTransformer?.start(composition, outputFile.absolutePath)
+            progress.isIndeterminate = true
+            progress.setProgressCompat(0, false)
+            mainHandler.post(progressTicker)
         } catch (error: Exception) {
             exportTransformer = null
-            setExportBusy(false)
+            activeExportFile = null
             outputFile.delete()
+            setExportBusy(false)
             showMessage(error.message ?: "Não foi possível iniciar a exportação.")
         }
+    }
+
+    private fun fpsSelectionValue(): String = when (fpsDropdown.text?.toString()) {
+        "30 FPS" -> "30"
+        "25 FPS" -> "25"
+        "20 FPS" -> "20"
+        "15 FPS" -> "15"
+        "12 FPS" -> "12"
+        "10 FPS" -> "10"
+        "8 FPS" -> "8"
+        "6 FPS" -> "6"
+        "5 FPS" -> "5"
+        else -> "auto"
+    }
+
+    private fun confirmCancelExport() {
+        if (exportTransformer == null) return
+        AlertDialog.Builder(this)
+            .setTitle("Cancelar exportação?")
+            .setMessage("O clipe em renderização será descartado.")
+            .setPositiveButton("Cancelar exportação") { _, _ ->
+                exportCancelled = true
+                val transformer = exportTransformer
+                exportTransformer = null
+                mainHandler.removeCallbacks(progressTicker)
+                runCatching { transformer?.cancel() }
+                activeExportFile?.delete()
+                activeExportFile = null
+                setExportBusy(false)
+                showMessage("Exportação cancelada.")
+            }
+            .setNegativeButton("Continuar renderizando", null)
+            .show()
+    }
+
+    private fun showExportError(message: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Não foi possível gerar o clipe")
+            .setMessage(message)
+            .setPositiveButton("Entendi", null)
+            .show()
+    }
+
+    private fun setExportBusy(busy: Boolean) {
+        createButton.isEnabled = !busy && visualUri != null &&
+            (visualKind == VisualKind.VIDEO || audioUri != null)
+        createButton.text = if (busy) "Renderizando…" else "Criar clipe com som"
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        progressLabel.visibility = if (busy) View.VISIBLE else View.GONE
+        cancelExportButton.visibility = if (busy) View.VISIBLE else View.GONE
+        if (busy) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    private fun updateCreateButton() {
+        if (!::createButton.isInitialized || exportTransformer != null) return
+        val validVisual = visualUri != null
+        val validAudio = visualKind == VisualKind.VIDEO || audioUri != null
+        createButton.isEnabled = validVisual && validAudio
+    }
+
+    // ------------------------------------------------------------------ result
+
+    private fun showResultDialog(file: File, clipSeconds: Double, fps: Int) {
+        val sizeLabel = String.format(Locale.getDefault(), "%.1f MB", file.length() / (1024.0 * 1024.0))
+        val message = "Duração: ${formatSecondsLabel(clipSeconds)}\nFPS: $fps\nTamanho: $sizeLabel\n\n" +
+            "Envie como vídeo com som ou salve uma cópia em qualquer pasta do aparelho."
+        AlertDialog.Builder(this)
+            .setTitle("Clipe pronto")
+            .setMessage(message)
+            .setPositiveButton("Enviar ao WhatsApp") { _, _ -> openWhatsAppSelector(file) }
+            .setNeutralButton("Salvar cópia") { _, _ ->
+                pendingSaveFile = file
+                saveClipLauncher.launch(ClipFiles.suggestedFileName(visualName))
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun saveClipCopy(source: File, target: Uri) {
+        showMessage("Salvando cópia…")
+        Thread {
+            val result = runCatching {
+                contentResolver.openOutputStream(target)?.use { output ->
+                    source.inputStream().use { input -> input.copyTo(output) }
+                } ?: throw IllegalStateException("Destino indisponível.")
+            }
+            runOnUiThread {
+                if (result.isSuccess) {
+                    showMessage("Cópia salva no local escolhido.")
+                } else {
+                    showMessage("Não foi possível salvar a cópia.")
+                }
+            }
+        }.start()
     }
 
     private fun openWhatsAppSelector(file: File) {
@@ -614,21 +1070,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setExportBusy(busy: Boolean, message: String = "") {
-        createButton.isEnabled = !busy && visualUri != null &&
-            (visualKind == VisualKind.VIDEO || audioUri != null)
-        createButton.text = if (busy) "Preparando clipe…" else "Criar clipe e abrir WhatsApp"
-        progress.visibility = if (busy) View.VISIBLE else View.GONE
-        progressLabel.visibility = if (busy) View.VISIBLE else View.GONE
-        progressLabel.text = message
+    // -------------------------------------------------------------- lifecycle
+
+    private fun installBackNavigationGuard() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (exportTransformer != null) {
+                    confirmCancelExport()
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+            }
+        })
     }
 
-    private fun updateCreateButton() {
-        if (!::createButton.isInitialized || exportTransformer != null) return
-        val validVisual = visualUri != null
-        val validAudio = visualKind == VisualKind.VIDEO || audioUri != null
-        createButton.isEnabled = validVisual && validAudio
+    override fun onPause() {
+        pausePreview()
+        audioPreviewPlayer?.pause()
+        super.onPause()
     }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        exportTransformer?.let { transformer -> runCatching { transformer.cancel() } }
+        exportTransformer = null
+        activeExportFile = null
+        previewPlayer?.release()
+        previewPlayer = null
+        audioPreviewPlayer?.release()
+        audioPreviewPlayer = null
+        super.onDestroy()
+    }
+
+    // ----------------------------------------------------------------- helpers
 
     private fun retainReadPermission(uri: Uri) {
         runCatching {
@@ -639,97 +1114,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun readDurationMs(uri: Uri): Long? = runCatching {
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(this, uri)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-        } finally {
-            retriever.release()
-        }
-    }.getOrNull()
-
-    private fun readVideoFrameRate(uri: Uri): Double? = runCatching {
-        val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(this, uri, null)
-            for (index in 0 until extractor.trackCount) {
-                val format = extractor.getTrackFormat(index)
-                val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
-                if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    val value = format.getInteger(MediaFormat.KEY_FRAME_RATE)
-                    if (value > 0) return@runCatching value.toDouble()
-                }
-            }
-            null
-        } finally {
-            extractor.release()
-        }
-    }.getOrNull()
-
-    private fun queryDisplayName(uri: Uri): String {
-        var result = ""
-        val cursor: Cursor? = contentResolver.query(
-            uri,
-            arrayOf(OpenableColumns.DISPLAY_NAME),
-            null,
-            null,
-            null
-        )
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val index = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (index >= 0) result = it.getString(index).orEmpty()
-            }
-        }
-        return result
-    }
-
-    private fun querySize(uri: Uri): Long? {
-        val cursor = contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
-        cursor?.use {
-            if (it.moveToFirst()) {
-                val index = it.getColumnIndex(OpenableColumns.SIZE)
-                if (index >= 0) return it.getLong(index).takeIf { size -> size >= 0L }
-            }
-        }
-        return null
-    }
-
-    private fun getShareDirectory(): File {
-        val directory = File(cacheDir, "shared")
-        if (!directory.exists() && !directory.mkdirs()) {
-            throw IllegalStateException("Não foi possível criar o diretório temporário.")
-        }
-        return directory
-    }
-
-    private fun cleanupExpiredShares() {
-        val directory = File(cacheDir, "shared")
-        val cutoff = System.currentTimeMillis() - CACHE_TTL_MS
-        directory.listFiles()?.forEach { file ->
-            if (file.isFile && file.lastModified() < cutoff) file.delete()
-        }
-    }
-
-    private fun safeOutputBaseName(value: String): String {
-        val withoutExtension = value.substringBeforeLast('.', value)
-        val normalized = Normalizer.normalize(withoutExtension, Normalizer.Form.NFD)
-            .replace(Regex("\\p{Mn}+"), "")
-            .lowercase(Locale.ROOT)
-            .replace(Regex("[^a-z0-9_-]+"), "-")
-            .trim('-', '_')
-            .take(48)
-        return normalized.ifBlank { "erikraft-sound-clip" }
-    }
-
-    private fun parseSeconds(value: CharSequence?): Double? =
-        value?.toString()?.trim()?.replace(',', '.')?.toDoubleOrNull()
-
     private fun formatDuration(durationMs: Long): String {
         val totalSeconds = durationMs / 1000L
         return String.format(Locale.ROOT, "%d:%02d", totalSeconds / 60L, totalSeconds % 60L)
     }
+
+    private fun formatSecondsLabel(seconds: Double): String =
+        String.format(Locale.getDefault(), "%.1f s", seconds)
 
     private fun sectionCard(number: String, title: String, description: String): LinearLayout {
         val card = MaterialCardView(this).apply {
@@ -902,20 +1293,6 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
-    private fun stopPreviewAudio() {
-        previewPlayer?.pause()
-    }
-
-    override fun onDestroy() {
-        exportTransformer?.let { transformer ->
-            runCatching { transformer.cancel() }
-        }
-        exportTransformer = null
-        previewPlayer?.release()
-        previewPlayer = null
-        super.onDestroy()
-    }
-
     private companion object {
         const val GREEN = 0xFF25D366.toInt()
         const val GREEN_LIGHT = 0xFF9AF2B9.toInt()
@@ -929,8 +1306,8 @@ class MainActivity : AppCompatActivity() {
         const val MUTED = 0xFFA5A9B8.toInt()
         const val WARNING = 0xFFFFD18A.toInt()
         const val DARK_TEXT = 0xFF07180D.toInt()
-        const val IMAGE_DEFAULT_DURATION_MS = 5_000L
         const val MAX_SOURCE_BYTES = 150L * 1024L * 1024L
+        const val IMAGE_PREVIEW_MAX_PX = 1080
         const val CACHE_TTL_MS = 24L * 60L * 60L * 1000L
     }
 }

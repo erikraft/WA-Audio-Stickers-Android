@@ -49,4 +49,47 @@ class NativeExportRulesTest {
         assertFalse(NativeExportRules.isValidClip(3.0, 3.05, 12.0))
         assertTrue(NativeExportRules.isValidClip(3.0, 3.1, 12.0))
     }
+
+    @Test
+    fun timelineValuesSnapToTenthsOfASecond() {
+        assertEquals(1.2, NativeExportRules.snapSeconds(1.2345), 0.0001)
+        assertEquals(1.3, NativeExportRules.snapSeconds(1.25), 0.0001)
+        assertEquals(0.0, NativeExportRules.snapSeconds(Double.NaN), 0.0001)
+    }
+
+    @Test
+    fun clampKeepsRangeInsideSourceWithMinimumLength() {
+        val clamped = NativeExportRules.clampClipRange(-2.0, 0.05, 12.0)
+        assertEquals(0.0, clamped.first, 0.0001)
+        assertEquals(0.1, clamped.second, 0.0001)
+    }
+
+    @Test
+    fun clampCapsClipLengthAtTenSeconds() {
+        val clamped = NativeExportRules.clampClipRange(1.0, 30.0, 40.0)
+        assertEquals(1.0, clamped.first, 0.0001)
+        assertEquals(11.0, clamped.second, 0.0001)
+    }
+
+    @Test
+    fun clampKeepsRangeInsideShortSource() {
+        val clamped = NativeExportRules.clampClipRange(0.0, 9.0, 2.0)
+        assertEquals(0.0, clamped.first, 0.0001)
+        assertEquals(2.0, clamped.second, 0.0001)
+        assertTrue(NativeExportRules.isValidClip(clamped.first, clamped.second, 2.0))
+    }
+
+    @Test
+    fun clampHandlesInvalidSourceDuration() {
+        val clamped = NativeExportRules.clampClipRange(0.0, 5.0, Double.NaN)
+        assertTrue(clamped.second > clamped.first)
+    }
+
+    @Test
+    fun imageDurationStaysBetweenHalfASecondAndTenSeconds() {
+        assertEquals(0.5, NativeExportRules.clampImageDuration(0.0), 0.0001)
+        assertEquals(10.0, NativeExportRules.clampImageDuration(45.0), 0.0001)
+        assertEquals(4.2, NativeExportRules.clampImageDuration(4.2), 0.0001)
+        assertEquals(0.5, NativeExportRules.clampImageDuration(Double.NaN), 0.0001)
+    }
 }

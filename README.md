@@ -5,13 +5,17 @@ Editor Android nativo em Kotlin, com interface Material 3 verde/escura e process
 ## Recursos nativos
 
 - Seleção de vídeos e imagens pelo seletor de documentos do Android (Storage Access Framework).
-- Pré-visualização de vídeo com Media3 ExoPlayer e pré-visualização de imagem.
-- Recorte de vídeo com início/fim configuráveis e duração máxima de 10 segundos.
-- Seleção de áudio externo para substituir o som original ou misturar as duas faixas.
-- Para imagens estáticas, criação de um clipe MP4 com faixa de áudio selecionada.
+- Pré-visualização de vídeo com Media3 ExoPlayer e pré-visualização de imagem decodificada em tamanho reduzido para não estourar a memória.
+- Linha do tempo com marcadores de início e fim (RangeSlider) sincronizada com os campos em segundos, mínimo de 0,1 s e máximo de 10 s.
+- Reprodução do trecho selecionado em loop, direto na prévia, para conferir o recorte antes de exportar.
+- Seleção de áudio externo para substituir o som original ou misturar as duas faixas, com botão para ouvir e remover a faixa.
+- Para imagens estáticas, duração do clipe ajustável de 0,5 s a 10 s, com clipe MP4 usando a faixa de áudio selecionada.
 - FPS máximo automático com base na taxa de quadros informada pelo vídeo, limitado a 30 FPS; escolha manual entre 30, 25, 20, 15, 12, 10, 8, 6 e 5 FPS.
 - Imagens estáticas usam 5 FPS no modo automático.
-- Exportação local para MP4 com a codificação disponível no dispositivo.
+- Exportação local para MP4 com a codificação disponível no dispositivo, com progresso real em porcentagem e cancelamento.
+- Tela permanece ligada durante a renderização e o botão Voltar pede confirmação antes de descartar o clipe em produção.
+- Diálogo de resultado com envio direto ao WhatsApp, salvamento de uma cópia em qualquer pasta via Storage Access Framework e fechamento.
+- Mensagens de erro traduzidas a partir dos códigos do Media3 (codec não suportado, falta de espaço, permissão perdida, falha de áudio) em vez de mensagens técnicas cruas.
 - Envio individual para WhatsApp ou WhatsApp Business. Se apenas um estiver instalado, o app abre diretamente esse destino; se ambos estiverem disponíveis, mostra a escolha.
 - Ícone adaptativo Android e camada monocromática para Themed Icons no Android 13+.
 - Sem conta, backend, permissão ampla de armazenamento ou permissão de internet.
@@ -26,6 +30,7 @@ Em 27 de novembro de 2026, o mantenedor do repositório oficial [WhatsApp/sticke
 
 ## Compatibilidade de mídia
 
+- O clipe renderizado fica no cache privado do app por 24 horas e é liberado ao app de destino por URI. Use "Salvar cópia" no diálogo de resultado para guardar o MP4 permanentemente em uma pasta escolhida por você.
 - Vídeos: os formatos dependem dos decodificadores disponíveis no Android/dispositivo.
 - Imagens: o Media3 usa a decodificação de imagem do Android.
 - GIF e outros formatos com múltiplos quadros são processados como um quadro estático pelo carregador padrão do Media3 nesta implementação nativa.
